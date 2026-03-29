@@ -1,0 +1,20 @@
+---
+# Gateway
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tir-inference-gateway
+  namespace: tir-inference
+spec:
+  gatewayClassName: kgateway
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: tir-inference-tls
+    - name: http
+      port: 80
+      protocol: HTTP

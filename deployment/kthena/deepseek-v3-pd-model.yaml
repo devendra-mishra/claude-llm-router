@@ -1,0 +1,119 @@
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelServing
+metadata:
+  name: deepseek-v3-pd
+  namespace: tir-inference
+spec:
+  schedulerName: volcano          # Use Volcano for gang scheduling
+  replicas: 1                     # 1 serving group
+
+  template:
+    restartGracePeriodSeconds: 120
+    gangPolicy:
+      minRoleReplicas:
+        prefill: 2
+        decode: 4
+    # Topology: schedule all pods in same HyperNode for RDMA
+    topologyPolicy:
+      hyperNode: true
+
+    roles:
+      # Prefill workers: compute-heavy, fewer but bigger
+      - name: prefill
+        replicas: 2
+        entryTemplate:
+          spec:
+            containers:
+              - name: vllm-prefill
+                image: vllm/vllm-openai:latest
+                command:
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                args:
+                  - "--model"
+                  - "deepseek-ai/DeepSeek-V3"
+                  - "--served-model-name"
+                  - "deepseek-v3"
+                  - "--port"
+                  - "8000"
+                  - "--tensor-parallel-size"
+                  - "4"
+                  - "--max-model-len"
+                  - "16384"
+                  - "--gpu-memory-utilization"
+                  - "0.92"
+                env:
+                  - name: HUGGING_FACE_HUB_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-token
+                        key: token
+                resources:
+                  limits:
+                    nvidia.com/gpu: "4"
+                    memory: 256Gi
+                  requests:
+                    nvidia.com/gpu: "4"
+                    memory: 256Gi
+                    cpu: "16"
+                ports:
+                  - containerPort: 8000
+            nodeSelector:
+              nvidia.com/gpu.product: "NVIDIA-H100-80GB-HBM3"
+          metadata:
+            labels:
+              app: vllm
+              model: deepseek-v3
+              llm-d.ai/role: prefill
+              tir.e2enetworks.com/model: deepseek-v3
+
+      # Decode workers: memory-bound, more pods
+      - name: decode
+        replicas: 4
+        entryTemplate:
+          spec:
+            containers:
+              - name: vllm-decode
+                image: vllm/vllm-openai:latest
+                command:
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                args:
+                  - "--model"
+                  - "deepseek-ai/DeepSeek-V3"
+                  - "--served-model-name"
+                  - "deepseek-v3"
+                  - "--port"
+                  - "8000"
+                  - "--tensor-parallel-size"
+                  - "2"
+                  - "--max-model-len"
+                  - "16384"
+                  - "--gpu-memory-utilization"
+                  - "0.90"
+                env:
+                  - name: HUGGING_FACE_HUB_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-token
+                        key: token
+                resources:
+                  limits:
+                    nvidia.com/gpu: "2"
+                    memory: 128Gi
+                  requests:
+                    nvidia.com/gpu: "2"
+                    memory: 128Gi
+                    cpu: "8"
+                ports:
+                  - containerPort: 8000
+            nodeSelector:
+              nvidia.com/gpu.product: "NVIDIA-A100-SXM4-80GB"
+          metadata:
+            labels:
+              app: vllm
+              model: deepseek-v3
+              llm-d.ai/role: decode
+              tir.e2enetworks.com/model: deepseek-v3

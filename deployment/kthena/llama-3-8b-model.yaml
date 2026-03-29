@@ -1,0 +1,75 @@
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelBooster
+metadata:
+  name: llama-3-8b
+  namespace: tir-inference
+  labels:
+    tir.e2enetworks.com/model: llama-3-8b
+    tir.e2enetworks.com/tier: standard
+spec:
+  name: llama-3-8b
+  owner: tir-platform
+  backend:
+    name: llama-3-8b-server
+    type: vLLM
+  modelURI: hf://meta-llama/Llama-3.1-8B-Instruct
+  cacheURI: pvc://model-cache-pvc/llama-3-8b
+
+  # Autoscaling with cost constraints
+  minReplicas: 2
+  maxReplicas: 8
+  autoscalingPolicy:
+    metrics:
+      - type: Custom
+        custom:
+          metricName: vllm_num_requests_waiting
+          target:
+            type: AverageValue
+            averageValue: "5"
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 60
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 300
+
+  # HuggingFace token
+  envFrom:
+    - secretRef:
+        name: hf-token
+
+  # Worker definition
+  workers:
+    - type: server
+      image: vllm/vllm-openai:latest
+      replicas: 2
+      pods: 1
+      resources:
+        requests:
+          cpu: "4"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 64Gi
+          nvidia.com/gpu: "1"
+      config:
+        served-model-name: llama-3.1-8b
+        host: "0.0.0.0"
+        port: "8000"
+        max-model-len: "8192"
+        gpu-memory-utilization: "0.90"
+        enable-prefix-caching: ""
+        disable-log-requests: ""
+      # Pod labels — these are what InferencePool selects on
+      podLabels:
+        app: vllm
+        model: llama
+        tir.e2enetworks.com/model: llama-3-8b

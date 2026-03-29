@@ -1,0 +1,14 @@
+---
+# PVC for model cache (shared)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache-pvc
+  namespace: tir-inference
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: sfs               # your storage class
+  resources:
+    requests:
+      storage: 500Gi

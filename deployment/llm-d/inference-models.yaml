@@ -1,0 +1,36 @@
+---
+# InferenceModel CRDs — map client model names to pools
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: llama-3-8b
+  namespace: tir-inference
+spec:
+  modelName: llama-3.1-8b           # client-facing name
+  criticality: Standard
+  poolRef:
+    name: vllm-llama
+
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: mistral-7b
+  namespace: tir-inference
+spec:
+  modelName: mistral-7b
+  criticality: Standard
+  poolRef:
+    name: vllm-mistral
+
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: deepseek-v3
+  namespace: tir-inference
+spec:
+  modelName: deepseek-v3
+  criticality: Critical              # highest priority
+  poolRef:
+    name: vllm-deepseek-v3

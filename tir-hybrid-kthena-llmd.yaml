@@ -1,0 +1,839 @@
+################################################################################
+#
+#  TIR HYBRID ARCHITECTURE: Kthena (lifecycle) + llm-d (routing) + kgateway (auth)
+#
+#  ┌─────────────────────────────────────────────────────────────────────┐
+#  │                        CLIENT / TIR SDK                            │
+#  └──────────────────────────┬──────────────────────────────────────────┘
+#                             │
+#  ┌──────────────────────────▼──────────────────────────────────────────┐
+#  │  kgateway                                                          │
+#  │  ├─ TLS termination                                                │
+#  │  ├─ JWT validation (TrafficPolicy.jwtAuth)                         │
+#  │  ├─ API key check (TrafficPolicy.apiKeyAuth)                       │
+#  │  ├─ ExtAuth gRPC → tir-auth-service (quota, RBAC, billing)        │
+#  │  └─ Rate limiting (per-tier)                                       │
+#  └──────────────────────────┬──────────────────────────────────────────┘
+#                             │ ext_proc
+#  ┌──────────────────────────▼──────────────────────────────────────────┐
+#  │  llm-d EPP (Endpoint Picker)                                       │
+#  │  ├─ queue-scorer                                                   │
+#  │  ├─ kv-cache-utilization-scorer                                    │
+#  │  ├─ prefix-cache-scorer (KVEvents from vLLM)                       │
+#  │  ├─ InferencePool selects pods by label: app=vllm, model=<name>    │
+#  │  └─ Returns best pod IP to Envoy                                   │
+#  └──────────────────────────┬──────────────────────────────────────────┘
+#                             │ direct pod routing
+#  ┌──────────────────────────▼──────────────────────────────────────────┐
+#  │  vLLM Pods (managed by Kthena ModelBooster/ModelServing)            │
+#  │  ├─ Prefill workers (compute-heavy, gang-scheduled by Volcano)     │
+#  │  ├─ Decode workers (memory-bound, topology-aware placement)        │
+#  │  └─ LoRA adapter pools (hot-swappable via Kthena)                  │
+#  └────────────────────────────────────────────────────────────────────┘
+#
+#  CONTROL PLANE (reconciliation loop):
+#  ┌────────────────────────────────────────────────────────────────────┐
+#  │  Kthena Controller Manager                                         │
+#  │  ├─ Reconciles ModelBooster/ModelServing CRDs                      │
+#  │  ├─ Creates ServingGroups with proper labels                       │
+#  │  ├─ Manages rolling updates, LoRA hot-swap                         │
+#  │  └─ Drives AutoScalingPolicy (cost-aware)                          │
+#  │                                                                    │
+#  │  Volcano Scheduler                                                 │
+#  │  ├─ Gang scheduling: all GPUs for TP job allocated atomically      │
+#  │  ├─ Topology-aware: same HyperNode for RDMA/NCCL bandwidth        │
+#  │  └─ PodGroup lifecycle                                             │
+#  └────────────────────────────────────────────────────────────────────┘
+#
+################################################################################
+
+
+################################################################################
+# PHASE 0: Prerequisites — Install the stack
+################################################################################
+
+# --- install-stack.sh ---
+
+#!/bin/bash
+set -euo pipefail
+
+NAMESPACE="${NAMESPACE:-tir-inference}"
+
+echo "=== 1. Install Volcano Scheduler ==="
+helm repo add volcano-sh https://volcano-sh.github.io/helm-charts
+helm repo update
+helm install volcano volcano-sh/volcano \
+  -n volcano-system --create-namespace \
+  --set scheduler.plugins.gang.enabled=true \
+  --set scheduler.plugins.topology.enabled=true
+
+echo "=== 2. Install Kthena (controller-manager only, no router) ==="
+helm install kthena oci://ghcr.io/volcano-sh/charts/kthena \
+  --version v0.3.0 \
+  --namespace kthena-system --create-namespace \
+  --set router.enabled=false  # We use llm-d EPP instead
+
+echo "=== 3. Install kgateway ==="
+helm install kgateway oci://ghcr.io/kgateway-dev/charts/kgateway \
+  --namespace kgateway-system --create-namespace
+
+echo "=== 4. Install Gateway API + Inference Extension CRDs ==="
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.3.0/standard-install.yaml
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/latest/download/manifests.yaml
+
+echo "=== 5. Install llm-d Inference Scheduler (EPP) ==="
+helm repo add llm-d-infra https://llm-d-incubation.github.io/llm-d-infra/
+helm repo update
+
+echo "=== 6. Create namespace ==="
+kubectl create namespace ${NAMESPACE} || true
+
+echo "=== Stack installed. Deploy models with kthena-models.yaml ==="
+
+
+################################################################################
+# PHASE 1: Kthena — Model Lifecycle (deploy, scale, update)
+################################################################################
+
+---
+# 1a. ModelBooster: Single CRD deploys Llama 3.1 8B with vLLM
+#     Kthena controller creates the pods, Volcano gang-schedules them
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelBooster
+metadata:
+  name: llama-3-8b
+  namespace: tir-inference
+  labels:
+    tir.e2enetworks.com/model: llama-3-8b
+    tir.e2enetworks.com/tier: standard
+spec:
+  name: llama-3-8b
+  owner: tir-platform
+  backend:
+    name: llama-3-8b-server
+    type: vLLM
+  modelURI: hf://meta-llama/Llama-3.1-8B-Instruct
+  cacheURI: pvc://model-cache-pvc/llama-3-8b
+
+  # Autoscaling with cost constraints
+  minReplicas: 2
+  maxReplicas: 8
+  autoscalingPolicy:
+    metrics:
+      - type: Custom
+        custom:
+          metricName: vllm_num_requests_waiting
+          target:
+            type: AverageValue
+            averageValue: "5"
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 60
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 300
+
+  # HuggingFace token
+  envFrom:
+    - secretRef:
+        name: hf-token
+
+  # Worker definition
+  workers:
+    - type: server
+      image: vllm/vllm-openai:latest
+      replicas: 2
+      pods: 1
+      resources:
+        requests:
+          cpu: "4"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 64Gi
+          nvidia.com/gpu: "1"
+      config:
+        served-model-name: llama-3.1-8b
+        host: "0.0.0.0"
+        port: "8000"
+        max-model-len: "8192"
+        gpu-memory-utilization: "0.90"
+        enable-prefix-caching: ""
+        disable-log-requests: ""
+      # Pod labels — these are what InferencePool selects on
+      podLabels:
+        app: vllm
+        model: llama
+        tir.e2enetworks.com/model: llama-3-8b
+
+---
+# 1b. ModelBooster: Mistral 7B (secondary model)
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelBooster
+metadata:
+  name: mistral-7b
+  namespace: tir-inference
+  labels:
+    tir.e2enetworks.com/model: mistral-7b
+spec:
+  name: mistral-7b
+  owner: tir-platform
+  backend:
+    name: mistral-7b-server
+    type: vLLM
+  modelURI: hf://mistralai/Mistral-7B-Instruct-v0.3
+  cacheURI: pvc://model-cache-pvc/mistral-7b
+
+  minReplicas: 1
+  maxReplicas: 4
+  envFrom:
+    - secretRef:
+        name: hf-token
+
+  workers:
+    - type: server
+      image: vllm/vllm-openai:latest
+      replicas: 1
+      pods: 1
+      resources:
+        requests:
+          cpu: "4"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 64Gi
+          nvidia.com/gpu: "1"
+      config:
+        served-model-name: mistral-7b
+        host: "0.0.0.0"
+        port: "8000"
+        max-model-len: "8192"
+        gpu-memory-utilization: "0.90"
+        enable-prefix-caching: ""
+      podLabels:
+        app: vllm
+        model: mistral
+        tir.e2enetworks.com/model: mistral-7b
+
+---
+# 1c. ModelServing: DeepSeek V3 with Prefill-Decode Disaggregation
+#     Gang-scheduled by Volcano, topology-aware placement
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelServing
+metadata:
+  name: deepseek-v3-pd
+  namespace: tir-inference
+spec:
+  schedulerName: volcano          # Use Volcano for gang scheduling
+  replicas: 1                     # 1 serving group
+
+  template:
+    restartGracePeriodSeconds: 120
+    gangPolicy:
+      minRoleReplicas:
+        prefill: 2
+        decode: 4
+    # Topology: schedule all pods in same HyperNode for RDMA
+    topologyPolicy:
+      hyperNode: true
+
+    roles:
+      # Prefill workers: compute-heavy, fewer but bigger
+      - name: prefill
+        replicas: 2
+        entryTemplate:
+          spec:
+            containers:
+              - name: vllm-prefill
+                image: vllm/vllm-openai:latest
+                command:
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                args:
+                  - "--model"
+                  - "deepseek-ai/DeepSeek-V3"
+                  - "--served-model-name"
+                  - "deepseek-v3"
+                  - "--port"
+                  - "8000"
+                  - "--tensor-parallel-size"
+                  - "4"
+                  - "--max-model-len"
+                  - "16384"
+                  - "--gpu-memory-utilization"
+                  - "0.92"
+                env:
+                  - name: HUGGING_FACE_HUB_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-token
+                        key: token
+                resources:
+                  limits:
+                    nvidia.com/gpu: "4"
+                    memory: 256Gi
+                  requests:
+                    nvidia.com/gpu: "4"
+                    memory: 256Gi
+                    cpu: "16"
+                ports:
+                  - containerPort: 8000
+            nodeSelector:
+              nvidia.com/gpu.product: "NVIDIA-H100-80GB-HBM3"
+          metadata:
+            labels:
+              app: vllm
+              model: deepseek-v3
+              llm-d.ai/role: prefill
+              tir.e2enetworks.com/model: deepseek-v3
+
+      # Decode workers: memory-bound, more pods
+      - name: decode
+        replicas: 4
+        entryTemplate:
+          spec:
+            containers:
+              - name: vllm-decode
+                image: vllm/vllm-openai:latest
+                command:
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                args:
+                  - "--model"
+                  - "deepseek-ai/DeepSeek-V3"
+                  - "--served-model-name"
+                  - "deepseek-v3"
+                  - "--port"
+                  - "8000"
+                  - "--tensor-parallel-size"
+                  - "2"
+                  - "--max-model-len"
+                  - "16384"
+                  - "--gpu-memory-utilization"
+                  - "0.90"
+                env:
+                  - name: HUGGING_FACE_HUB_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-token
+                        key: token
+                resources:
+                  limits:
+                    nvidia.com/gpu: "2"
+                    memory: 128Gi
+                  requests:
+                    nvidia.com/gpu: "2"
+                    memory: 128Gi
+                    cpu: "8"
+                ports:
+                  - containerPort: 8000
+            nodeSelector:
+              nvidia.com/gpu.product: "NVIDIA-A100-SXM4-80GB"
+          metadata:
+            labels:
+              app: vllm
+              model: deepseek-v3
+              llm-d.ai/role: decode
+              tir.e2enetworks.com/model: deepseek-v3
+
+
+################################################################################
+# PHASE 2: llm-d — Intelligent Routing (InferencePool + EPP)
+################################################################################
+
+---
+# 2a. InferencePool for Llama — selects pods by the SAME labels
+#     that Kthena's ModelBooster applies
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferencePool
+metadata:
+  name: vllm-llama
+  namespace: tir-inference
+spec:
+  targetPortNumber: 8000
+  selector:
+    matchLabels:
+      app: vllm
+      model: llama                  # matches Kthena podLabels
+  extensionRef:
+    name: vllm-llama-epp
+
+---
+# 2b. InferencePool for Mistral
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferencePool
+metadata:
+  name: vllm-mistral
+  namespace: tir-inference
+spec:
+  targetPortNumber: 8000
+  selector:
+    matchLabels:
+      app: vllm
+      model: mistral
+  extensionRef:
+    name: vllm-mistral-epp
+
+---
+# 2c. InferencePool for DeepSeek V3 (P/D disaggregated)
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferencePool
+metadata:
+  name: vllm-deepseek-v3
+  namespace: tir-inference
+spec:
+  targetPortNumber: 8000
+  selector:
+    matchLabels:
+      app: vllm
+      model: deepseek-v3
+  extensionRef:
+    name: vllm-deepseek-epp
+
+---
+# 2d. EPP Deployment for Llama pool
+#     The EPP watches the InferencePool pods, scrapes vLLM metrics,
+#     and makes GPU-aware routing decisions via ext_proc
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-llama-epp
+  namespace: tir-inference
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llm-d-epp
+      pool: llama
+  template:
+    metadata:
+      labels:
+        app: llm-d-epp
+        pool: llama
+    spec:
+      serviceAccountName: llm-d-epp
+      containers:
+        - name: epp
+          image: ghcr.io/llm-d/llm-d-inference-scheduler:v0.6.0
+          args:
+            - --poolName=vllm-llama
+            - --poolNamespace=tir-inference
+          ports:
+            - name: grpc
+              containerPort: 9002
+            - name: metrics
+              containerPort: 9090
+          env:
+            - name: EPP_PLUGINS_CONFIG
+              value: /etc/epp/config.yaml
+          volumeMounts:
+            - name: epp-config
+              mountPath: /etc/epp
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+      volumes:
+        - name: epp-config
+          configMap:
+            name: epp-scorer-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-llama-epp
+  namespace: tir-inference
+spec:
+  selector:
+    app: llm-d-epp
+    pool: llama
+  ports:
+    - name: grpc
+      port: 9002
+      targetPort: 9002
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+
+---
+# 2e. EPP Scorer Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: epp-scorer-config
+  namespace: tir-inference
+data:
+  config.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: queue-scorer
+      - type: kv-cache-utilization-scorer
+      - type: prefix-cache-scorer
+        parameters:
+          maxPrefixBlocksToMatch: 256
+          lruCapacityPerServer: 31250
+      - type: max-score-picker
+    # Weights: queue:kv-cache:prefix = 2:2:1
+    schedulingProfiles:
+      - name: default
+        plugins:
+          - pluginRef: queue-scorer
+            weight: 2
+          - pluginRef: kv-cache-utilization-scorer
+            weight: 2
+          - pluginRef: prefix-cache-scorer
+            weight: 1
+          - pluginRef: max-score-picker
+
+---
+# 2f. EPP config for DeepSeek (P/D disaggregation aware)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: epp-pd-config
+  namespace: tir-inference
+data:
+  pd-config.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    featureGates:
+      - prepareDataPlugins
+    plugins:
+      - type: prefill-header-handler
+      - type: prefix-cache-scorer
+        parameters:
+          maxPrefixBlocksToMatch: 256
+          lruCapacityPerServer: 31250
+      - type: queue-scorer
+      - type: prefill-filter          # route prefill to prefill pods
+      - type: decode-filter            # route decode to decode pods
+      - type: max-score-picker
+      - type: prefix-based-pd-decider
+        parameters:
+          nonCachedTokens: 16
+      - type: pd-profile-handler
+
+---
+# 2g. InferenceModel CRDs — map client model names to pools
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: llama-3-8b
+  namespace: tir-inference
+spec:
+  modelName: llama-3.1-8b           # client-facing name
+  criticality: Standard
+  poolRef:
+    name: vllm-llama
+
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: mistral-7b
+  namespace: tir-inference
+spec:
+  modelName: mistral-7b
+  criticality: Standard
+  poolRef:
+    name: vllm-mistral
+
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceModel
+metadata:
+  name: deepseek-v3
+  namespace: tir-inference
+spec:
+  modelName: deepseek-v3
+  criticality: Critical              # highest priority
+  poolRef:
+    name: vllm-deepseek-v3
+
+---
+# 2h. RBAC for EPP to list/watch pods
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-d-epp
+  namespace: tir-inference
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: llm-d-epp-reader
+  namespace: tir-inference
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.x-k8s.io"]
+    resources: ["inferencepools", "inferencemodels"]
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: llm-d-epp-reader
+  namespace: tir-inference
+subjects:
+  - kind: ServiceAccount
+    name: llm-d-epp
+roleRef:
+  kind: Role
+  name: llm-d-epp-reader
+  apiGroup: rbac.authorization.k8s.io
+
+
+################################################################################
+# PHASE 3: kgateway — Auth, TLS, Rate Limiting
+################################################################################
+
+---
+# 3a. Gateway
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tir-inference-gateway
+  namespace: tir-inference
+spec:
+  gatewayClassName: kgateway
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: tir-inference-tls
+    - name: http
+      port: 80
+      protocol: HTTP
+
+---
+# 3b. HTTPRoute — routes /v1/* to InferencePool (not K8s Service)
+#     Body-based routing parses the "model" field in JSON body
+#     to select the right InferencePool
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: tir-inference-route
+  namespace: tir-inference
+spec:
+  parentRefs:
+    - name: tir-inference-gateway
+  rules:
+    # Default route to llama pool
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - group: inference.networking.x-k8s.io
+          kind: InferencePool
+          name: vllm-llama
+
+---
+# 3c. JWT Auth — validate TIR IAM tokens
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: tir-jwt-auth
+  namespace: tir-inference
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tir-inference-gateway
+  jwtAuth:
+    providers:
+      - name: tir-iam
+        issuer: "https://auth.e2enetworks.com"
+        audiences:
+          - "tir-inference-api"
+        jwks:
+          remoteJWKS:
+            url: "https://auth.e2enetworks.com/.well-known/jwks.json"
+            cacheDuration: "300s"
+        claimToHeaders:
+          - claim: "sub"
+            header: "x-user-id"
+          - claim: "team_id"
+            header: "x-team-id"
+          - claim: "project_id"
+            header: "x-project-id"
+        tokenSource:
+          - headerSource:
+              name: "Authorization"
+              prefix: "Bearer "
+
+---
+# 3d. ExtAuth — custom auth service for quota/billing
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: GatewayExtension
+metadata:
+  name: tir-ext-auth
+  namespace: tir-inference
+spec:
+  type: ExtAuth
+  extAuth:
+    failOpen: false
+    grpcService:
+      backendRef:
+        name: tir-auth-service
+        port: 9001
+
+---
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: tir-ext-auth-policy
+  namespace: tir-inference
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tir-inference-gateway
+  extAuth:
+    extensionRef:
+      name: tir-ext-auth
+
+---
+# 3e. Rate limiting per tier
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: tir-rate-limit
+  namespace: tir-inference
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: tir-inference-route
+  rateLimit:
+    local:
+      tokenBucket:
+        maxTokens: 100
+        tokensPerFill: 100
+        fillInterval: "60s"
+
+
+################################################################################
+# PHASE 4: Observability — Prometheus + Grafana
+################################################################################
+
+---
+# 4a. ServiceMonitor for vLLM pods
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vllm-metrics
+  namespace: tir-inference
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: vllm
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+
+---
+# 4b. ServiceMonitor for EPP
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: epp-metrics
+  namespace: tir-inference
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: llm-d-epp
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+
+---
+# 4c. PVC for model cache (shared)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache-pvc
+  namespace: tir-inference
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: sfs               # your storage class
+  resources:
+    requests:
+      storage: 500Gi
+
+
+################################################################################
+# PHASE 5: Day 2 Operations — LoRA hot-swap, canary, rollback
+################################################################################
+
+# --- 5a. Add LoRA adapter to running model (Kthena handles this) ---
+# kubectl patch modelbooster llama-3-8b -n tir-inference --type merge -p '
+# spec:
+#   loraAdapters:
+#     - name: customer-support-v2
+#       adapterURI: hf://my-org/customer-support-lora-v2
+#       weight: 1
+# '
+
+# --- 5b. Canary a new model version via InferenceModel weights ---
+# apiVersion: inference.networking.x-k8s.io/v1alpha2
+# kind: InferenceModel
+# metadata:
+#   name: llama-3-canary
+#   namespace: tir-inference
+# spec:
+#   modelName: llama-3.1-8b
+#   criticality: Standard
+#   poolRef:
+#     name: vllm-llama
+#   targetModels:
+#     - name: meta-llama/Llama-3.1-8B-Instruct     # stable
+#       weight: 90
+#     - name: meta-llama/Llama-3.2-8B-Instruct      # canary
+#       weight: 10
+
+# --- 5c. Scale a model (Kthena autoscaler handles automatically, or manual) ---
+# kubectl patch modelbooster llama-3-8b -n tir-inference --type merge -p '
+# spec:
+#   minReplicas: 4
+#   maxReplicas: 16
+# '
+
+# --- 5d. Rolling update to new vLLM version ---
+# kubectl patch modelbooster llama-3-8b -n tir-inference --type merge -p '
+# spec:
+#   workers:
+#     - type: server
+#       image: vllm/vllm-openai:v0.8.0
+# '
+# Kthena handles zero-downtime rolling update automatically

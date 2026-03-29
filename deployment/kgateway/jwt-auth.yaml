@@ -1,0 +1,33 @@
+---
+# JWT Auth — validate TIR IAM tokens
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: tir-jwt-auth
+  namespace: tir-inference
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tir-inference-gateway
+  jwtAuth:
+    providers:
+      - name: tir-iam
+        issuer: "https://auth.e2enetworks.com"
+        audiences:
+          - "tir-inference-api"
+        jwks:
+          remoteJWKS:
+            url: "https://auth.e2enetworks.com/.well-known/jwks.json"
+            cacheDuration: "300s"
+        claimToHeaders:
+          - claim: "sub"
+            header: "x-user-id"
+          - claim: "team_id"
+            header: "x-team-id"
+          - claim: "project_id"
+            header: "x-project-id"
+        tokenSource:
+          - headerSource:
+              name: "Authorization"
+              prefix: "Bearer "

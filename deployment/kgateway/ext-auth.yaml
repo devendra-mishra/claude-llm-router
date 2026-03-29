@@ -1,0 +1,30 @@
+---
+# ExtAuth — custom auth service for quota/billing
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: GatewayExtension
+metadata:
+  name: tir-ext-auth
+  namespace: tir-inference
+spec:
+  type: ExtAuth
+  extAuth:
+    failOpen: false
+    grpcService:
+      backendRef:
+        name: tir-auth-service
+        port: 9001
+
+---
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: tir-ext-auth-policy
+  namespace: tir-inference
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: tir-inference-gateway
+  extAuth:
+    extensionRef:
+      name: tir-ext-auth

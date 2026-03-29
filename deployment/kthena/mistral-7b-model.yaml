@@ -1,0 +1,47 @@
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelBooster
+metadata:
+  name: mistral-7b
+  namespace: tir-inference
+  labels:
+    tir.e2enetworks.com/model: mistral-7b
+spec:
+  name: mistral-7b
+  owner: tir-platform
+  backend:
+    name: mistral-7b-server
+    type: vLLM
+  modelURI: hf://mistralai/Mistral-7B-Instruct-v0.3
+  cacheURI: pvc://model-cache-pvc/mistral-7b
+
+  minReplicas: 1
+  maxReplicas: 4
+  envFrom:
+    - secretRef:
+        name: hf-token
+
+  workers:
+    - type: server
+      image: vllm/vllm-openai:latest
+      replicas: 1
+      pods: 1
+      resources:
+        requests:
+          cpu: "4"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "8"
+          memory: 64Gi
+          nvidia.com/gpu: "1"
+      config:
+        served-model-name: mistral-7b
+        host: "0.0.0.0"
+        port: "8000"
+        max-model-len: "8192"
+        gpu-memory-utilization: "0.90"
+        enable-prefix-caching: ""
+      podLabels:
+        app: vllm
+        model: mistral
+        tir.e2enetworks.com/model: mistral-7b

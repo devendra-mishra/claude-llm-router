@@ -1,0 +1,35 @@
+---
+# ServiceMonitor for vLLM pods
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vllm-metrics
+  namespace: tir-inference
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: vllm
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+
+---
+# ServiceMonitor for EPP
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: epp-metrics
+  namespace: tir-inference
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: llm-d-epp
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s

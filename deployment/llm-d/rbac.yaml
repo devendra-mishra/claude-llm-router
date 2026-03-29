@@ -1,0 +1,35 @@
+---
+# RBAC for EPP to list/watch pods
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-d-epp
+  namespace: tir-inference
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: llm-d-epp-reader
+  namespace: tir-inference
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.x-k8s.io"]
+    resources: ["inferencepools", "inferencemodels"]
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: llm-d-epp-reader
+  namespace: tir-inference
+subjects:
+  - kind: ServiceAccount
+    name: llm-d-epp
+roleRef:
+  kind: Role
+  name: llm-d-epp-reader
+  apiGroup: rbac.authorization.k8s.io
